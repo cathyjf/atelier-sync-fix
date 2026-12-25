@@ -8,6 +8,13 @@
 namespace atfix {
 constexpr auto kLogQueryInterfaceCalls = false;
 
+// Ryza DX can clone a character's vertex buffer twice when loading `.g1h` data.
+// The second clone reads the first at `Atelier_Ryza_DX.exe` RVA `0xAD2A9A`
+// and uses the mapped bytes to initialize a new buffer at `0xAD2ABB`.
+// Redirecting that read to `D3D11_MAP_WRITE_DISCARD` invalidates those bytes.
+// https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_map
+constexpr auto kRedirectVertexBufferMaps = false;
+
 static mutex  g_globalMutex;
 
 /** Metadata */
@@ -903,23 +910,27 @@ public:
   HRESULT FinishCommandList(BOOL RestoreDeferredContextState, ID3D11CommandList** ppCommandList) override { return ctx->FinishCommandList(RestoreDeferredContextState, ppCommandList); }
 
   HRESULT Map(ID3D11Resource* pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_MAPPED_SUBRESOURCE* pMappedResource) override {
-    ID3D11Buffer* vertexBuffer = nullptr;
-    UINT size = sizeof(vertexBuffer);
-    if (SUCCEEDED(pResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &vertexBuffer))) {
-      HRESULT res = ctx->Map(vertexBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, pMappedResource);
-      vertexBuffer->Release();
-      return res;
+    if constexpr (kRedirectVertexBufferMaps) {
+      ID3D11Buffer* vertexBuffer = nullptr;
+      UINT size = sizeof(vertexBuffer);
+      if (SUCCEEDED(pResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &vertexBuffer))) {
+        HRESULT res = ctx->Map(vertexBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, pMappedResource);
+        vertexBuffer->Release();
+        return res;
+      }
     }
     return ctx->Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
   }
 
   void Unmap(ID3D11Resource* pResource, UINT Subresource) override {
-    ID3D11Buffer* vertexBuffer = nullptr;
-    UINT size = sizeof(vertexBuffer);
-    if (SUCCEEDED(pResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &vertexBuffer))) {
-      ctx->Unmap(vertexBuffer, 0);
-      vertexBuffer->Release();
-      return;
+    if constexpr (kRedirectVertexBufferMaps) {
+      ID3D11Buffer* vertexBuffer = nullptr;
+      UINT size = sizeof(vertexBuffer);
+      if (SUCCEEDED(pResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &vertexBuffer))) {
+        ctx->Unmap(vertexBuffer, 0);
+        vertexBuffer->Release();
+        return;
+      }
     }
     ctx->Unmap(pResource, Subresource);
   }
@@ -952,38 +963,40 @@ public:
   void CopyResource(
           ID3D11Resource*           pDstResource,
           ID3D11Resource*           pSrcResource) override {
-    if (isImmediatecontext(ctx)) {
-      ID3D11Buffer* srcBuffer = nullptr;
-      ID3D11Buffer* dstBuffer = nullptr;
-      UINT size = sizeof(srcBuffer);
-      bool skip_rest = false;
-      if (SUCCEEDED(pSrcResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &srcBuffer))) {
-          // Don't copy back to vertex buffer
-          srcBuffer->Release();
-          return;
-      }
-      if (SUCCEEDED(pDstResource->QueryInterface(IID_PPV_ARGS(&dstBuffer)))) {
-        if (SUCCEEDED(pSrcResource->QueryInterface(IID_PPV_ARGS(&srcBuffer)))) {
-          D3D11_BUFFER_DESC srcDesc, dstDesc;
-          srcBuffer->GetDesc(&srcDesc);
-          dstBuffer->GetDesc(&dstDesc);
-          if (srcDesc.Usage == D3D11_USAGE_DYNAMIC && srcDesc.BindFlags == D3D11_BIND_VERTEX_BUFFER && dstDesc.Usage == D3D11_USAGE_STAGING)
-          {
-            // Game really likes copying to and from vertex buffers
-            // AMD Windows driver syncs with the driver thread for every D3D11_MAP_READWRITE map
-            // Skip it entirely by redirecting the map to the vertex buffer with D3D11_MAP_WRITE_DISCARD
-            // Then drop any copies from the staging buffer, since it wasn't updated
-            // Helps the Ryza synthesis UI (which really spams this) keep a smooth 144fps
-            // Also removes frame drops when jumping in Ryza 2 on steam deck
-            skip_rest = true;
-            dstBuffer->SetPrivateDataInterface(IID_CopiedVertexBuffer, srcBuffer);
-          }
-          srcBuffer->Release();
+    if constexpr (kRedirectVertexBufferMaps) {
+      if (isImmediatecontext(ctx)) {
+        ID3D11Buffer* srcBuffer = nullptr;
+        ID3D11Buffer* dstBuffer = nullptr;
+        UINT size = sizeof(srcBuffer);
+        bool skip_rest = false;
+        if (SUCCEEDED(pSrcResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &srcBuffer))) {
+            // Don't copy back to vertex buffer
+            srcBuffer->Release();
+            return;
         }
-        dstBuffer->Release();
+        if (SUCCEEDED(pDstResource->QueryInterface(IID_PPV_ARGS(&dstBuffer)))) {
+          if (SUCCEEDED(pSrcResource->QueryInterface(IID_PPV_ARGS(&srcBuffer)))) {
+            D3D11_BUFFER_DESC srcDesc, dstDesc;
+            srcBuffer->GetDesc(&srcDesc);
+            dstBuffer->GetDesc(&dstDesc);
+            if (srcDesc.Usage == D3D11_USAGE_DYNAMIC && srcDesc.BindFlags == D3D11_BIND_VERTEX_BUFFER && dstDesc.Usage == D3D11_USAGE_STAGING)
+            {
+              // Game really likes copying to and from vertex buffers
+              // AMD Windows driver syncs with the driver thread for every D3D11_MAP_READWRITE map
+              // Skip it entirely by redirecting the map to the vertex buffer with D3D11_MAP_WRITE_DISCARD
+              // Then drop any copies from the staging buffer, since it wasn't updated
+              // Helps the Ryza synthesis UI (which really spams this) keep a smooth 144fps
+              // Also removes frame drops when jumping in Ryza 2 on steam deck
+              skip_rest = true;
+              dstBuffer->SetPrivateDataInterface(IID_CopiedVertexBuffer, srcBuffer);
+            }
+            srcBuffer->Release();
+          }
+          dstBuffer->Release();
+        }
+        if (skip_rest)
+            return;
       }
-      if (skip_rest)
-          return;
     }
 
     ID3D11Resource* dstShadow = getShadowResource(pDstResource);
@@ -1024,13 +1037,15 @@ public:
           UINT                      SrcSubresource,
     const D3D11_BOX*                pSrcBox) override {
 
-    if (isImmediatecontext(ctx)) {
-      ID3D11Buffer* srcBuffer = nullptr;
-      UINT size = sizeof(srcBuffer);
-      if (SUCCEEDED(pSrcResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &srcBuffer))) {
-        // Don't copy back to vertex buffer
-        srcBuffer->Release();
-        return;
+    if constexpr (kRedirectVertexBufferMaps) {
+      if (isImmediatecontext(ctx)) {
+        ID3D11Buffer* srcBuffer = nullptr;
+        UINT size = sizeof(srcBuffer);
+        if (SUCCEEDED(pSrcResource->GetPrivateData(IID_CopiedVertexBuffer, &size, &srcBuffer))) {
+          // Don't copy back to vertex buffer
+          srcBuffer->Release();
+          return;
+        }
       }
     }
 
