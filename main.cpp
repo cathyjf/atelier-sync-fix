@@ -111,21 +111,7 @@ DLLEXPORT HRESULT __stdcall D3D11CreateDevice(
   if (FAILED(hr))
     return hr;
 
-  device = atfix::hookDevice(device);
-  context = atfix::hookContext(context);
-
-  if (ppDevice) {
-    device->AddRef();
-    *ppDevice = device;
-  }
-
-  if (ppImmediateContext) {
-    context->AddRef();
-    *ppImmediateContext = context;
-  }
-
-  device->Release();
-  context->Release();
+  atfix::hookDevice(device, context, ppDevice, ppImmediateContext);
   return hr;
 }
 
@@ -166,21 +152,7 @@ DLLEXPORT HRESULT __stdcall D3D11CreateDeviceAndSwapChain(
   if (FAILED(hr))
     return hr;
 
-  device = atfix::hookDevice(device);
-  context = atfix::hookContext(context);
-
-  if (ppDevice) {
-    device->AddRef();
-    *ppDevice = device;
-  }
-
-  if (ppImmediateContext) {
-    context->AddRef();
-    *ppImmediateContext = context;
-  }
-
-  device->Release();
-  context->Release();
+  atfix::hookDevice(device, context, ppDevice, ppImmediateContext);
   return hr;
 }
 

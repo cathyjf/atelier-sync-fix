@@ -6,8 +6,10 @@
 
 namespace atfix {
 
-ID3D11Device* hookDevice(ID3D11Device* pDevice);
-ID3D11DeviceContext* hookContext(ID3D11DeviceContext* pContext);
+// Wrap the native device and immediate context returned by D3D11, consuming
+// both references. Return one reference for each requested output.
+void hookDevice(ID3D11Device* pDevice, ID3D11DeviceContext* pContext,
+  ID3D11Device** ppDevice, ID3D11DeviceContext** ppImmediateContext);
 
 /* lives in main.cpp */
 extern Log log;

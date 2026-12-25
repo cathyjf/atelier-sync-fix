@@ -1,5 +1,6 @@
 #include <array>
 #include <cstring>
+#include <memory>
 
 #include "impl.h"
 #include "util.h"
@@ -426,7 +427,7 @@ void updateViewShadowResource(
 void updateRtvShadowResources(
         ID3D11DeviceContext*      pContext) {
   std::array<ID3D11RenderTargetView*, 8> rtvs;
-  pContext->OMGetRenderTargets(rtvs.size(), rtvs.data(), nullptr);
+  pContext->OMGetRenderTargets(std::tuple_size_v<decltype(rtvs)>, rtvs.data(), nullptr);
 
   for (ID3D11RenderTargetView* rtv : rtvs) {
     if (rtv) {
@@ -439,7 +440,7 @@ void updateRtvShadowResources(
 void updateUavShadowResources(
         ID3D11DeviceContext*      pContext) {
   std::array<ID3D11UnorderedAccessView*, 8> uavs;
-  pContext->CSGetUnorderedAccessViews(0, uavs.size(), uavs.data());
+  pContext->CSGetUnorderedAccessViews(0, std::tuple_size_v<decltype(uavs)>, uavs.data());
 
   for (ID3D11UnorderedAccessView* uav : uavs) {
     if (uav) {
@@ -571,13 +572,31 @@ HRESULT tryCpuCopy(
   return S_OK;
 }
 
+template <class T>
+using UniqueComPtr = std::unique_ptr<T, decltype([](IUnknown* const object) static noexcept {
+  object->Release();
+})>;
+
+ID3D11DeviceContext* hookContext(ID3D11DeviceContext*);
+
 class DeviceWrapper final : public ID3D11Device, IDXGIDevice1 {
   LONG refcnt;
   ID3D11Device* dev;
   IDXGIDevice1* dxgi;
 
+  // Special K 26.12.24.7 caches the pointer returned by `GetImmediateContext`
+  // on the first `Present`. Its local `SK_ComPtr` releases the reference before
+  // the overlay uses the cached pointer. A fresh wrapper for each call would
+  // be destroyed at that release, even while the native context is alive.
+  // https://github.com/SpecialKO/SpecialK/blob/main/src/render/dxgi/dxgi.cpp#L3273-L3294
+  //
+  // The device keeps the wrapper's initial reference. Each caller gets a
+  // separate reference to that same wrapper, including at device creation.
+  UniqueComPtr<ID3D11DeviceContext> immediateContext;
+
 public:
-  DeviceWrapper(ID3D11Device* dev_) : refcnt(1), dev(dev_), dxgi(nullptr) {
+  DeviceWrapper(ID3D11Device* dev_, ID3D11DeviceContext* context)
+  : refcnt(1), dev(dev_), dxgi(nullptr), immediateContext(hookContext(context)) {
     dev->QueryInterface(IID_PPV_ARGS(&dxgi));
   }
 
@@ -683,8 +702,8 @@ public:
 
   void STDMETHODCALLTYPE GetImmediateContext(
           ID3D11DeviceContext**     ppImmediateContext) override {
-    dev->GetImmediateContext(ppImmediateContext);
-    *ppImmediateContext = hookContext(*ppImmediateContext);
+    immediateContext->AddRef();
+    *ppImmediateContext = immediateContext.get();
   }
 
   HRESULT STDMETHODCALLTYPE CreateDeferredContext(
@@ -1103,9 +1122,16 @@ public:
   }
 };
 
-ID3D11Device* hookDevice(ID3D11Device* pDevice) {
+void hookDevice(ID3D11Device* pDevice, ID3D11DeviceContext* pContext,
+    ID3D11Device** ppDevice, ID3D11DeviceContext** ppImmediateContext) {
   log("Hooking device ", pDevice);
-  return new DeviceWrapper(pDevice);
+  UniqueComPtr<ID3D11Device> device(new DeviceWrapper(pDevice, pContext));
+
+  if (ppImmediateContext)
+    device->GetImmediateContext(ppImmediateContext);
+
+  if (ppDevice)
+    *ppDevice = device.release();
 }
 
 ID3D11DeviceContext* hookContext(ID3D11DeviceContext* pContext) {
